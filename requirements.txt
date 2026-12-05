@@ -1,5 +1,4 @@
-python-telegram-bot[job-queue]==22.8
-python-dotenv==1.2.4
-anthropic==2.16.0
-APScheduler==3.11.3
-tzdata==2026.6
+python-telegram-bot[job-queue]
+python-dotenv
+anthropic
+tzdata
