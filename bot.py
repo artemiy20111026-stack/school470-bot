@@ -85,16 +85,6 @@ from telegram.ext import (      # инструменты для работы с 
 # Если файла .env нет, функция просто ничего не сделает — бот сообщит об ошибке позже.
 load_dotenv()
 
-# Часовой пояс сервера. На хостинге обычно UTC — без этой строки все
-# напоминания и отчёт в 21:00 сдвинулись бы на 3 часа. По умолчанию Москва.
-# Можно переопределить в .env: TIMEZONE=Europe/Moscow
-os.environ.setdefault("TZ", os.getenv("TIMEZONE", "Europe/Moscow"))
-try:
-    import time as _time
-    _time.tzset()          # перечитываем TZ (есть только на Linux/macOS)
-except (AttributeError, OSError):
-    pass
-
 # Папка, в которой находится этот файл bot.py.
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -104,6 +94,24 @@ BASE_DIR = Path(__file__).resolve().parent
 # поэтому данные лежат рядом с bot.py, как раньше.
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR)))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# Если .env лежит в постоянной папке данных (/app/data/.env на BotHost),
+# читаем его. Так не нужно вручную вписывать переменные в панели:
+# достаточно один раз загрузить файл в /app/data. Переменные, заданные
+# в панели BotHost, имеют приоритет (override=False).
+for _env_path in (DATA_DIR / ".env", Path("/app/data/.env")):
+    if _env_path.exists():
+        load_dotenv(_env_path, override=False)
+
+# Часовой пояс сервера. На хостинге обычно UTC — без этой строки все
+# напоминания и отчёт в 21:00 сдвинулись бы на 3 часа. По умолчанию Москва.
+# Можно переопределить в .env: TIMEZONE=Europe/Moscow
+os.environ.setdefault("TZ", os.getenv("TIMEZONE", "Europe/Moscow"))
+try:
+    import time as _time
+    _time.tzset()          # перечитываем TZ (есть только на Linux/macOS)
+except (AttributeError, OSError):
+    pass
 
 def _data_file(name):
     """Путь к изменяемому JSON в DATA_DIR.
@@ -166,11 +174,33 @@ REMINDERS_FILE = _data_file("reminders.json")
 # Кто из учителей подписан на своё расписание (chat_id → учитель).
 TEACHER_USERS_FILE = _data_file("teacher_users.json")
 
+# Расход ИИ-запросов за день (chat_id → {date, count}). Нужен для лимита,
+# чтобы бот не превратился в бесплатный ChatGPT и не сжёг баланс DeepSeek.
+AI_USAGE_FILE = _data_file("ai_usage.json")
+
 # Время ежедневного отчёта (можно изменить в .env: STATS_TIME=21:00).
 STATS_TIME = os.getenv("STATS_TIME", "21:00")
 
 # Код доступа к режиму учителя (можно изменить в .env: TEACHER_CODE=470).
 TEACHER_CODE = os.getenv("TEACHER_CODE", "470")
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    """Читает целое число из .env и не падает, если там опечатка."""
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+# Экономия токенов DeepSeek:
+# - в историю уходит максимум 4 сообщения (2 пары «вопрос-ответ»);
+# - на одного пользователя — не больше 10 ИИ-запросов в сутки.
+# Оба значения можно изменить в .env, не трогая код.
+AI_HISTORY_LIMIT = _env_int("AI_HISTORY_LIMIT", 4, 2)
+# История хранится парами «вопрос-ответ», поэтому делаем её чётной.
+AI_HISTORY_LIMIT = max(2, AI_HISTORY_LIMIT - (AI_HISTORY_LIMIT % 2))
+AI_DAILY_LIMIT = _env_int("AI_DAILY_LIMIT", 10, 1)
 
 # Учебные дни недели. Индекс в списке совпадает с номером дня у datetime:
 # datetime.weekday() → 0 = понедельник, 1 = вторник, ... 5 = суббота, 6 = воскресенье.
@@ -300,13 +330,14 @@ ADMIN_MAX_TOKENS = {
     "replacements": 2048,
 }
 
-# Системная инструкция для AI-помощника (короткие ответы = экономия токенов).
+# Системная инструкция для AI-помощника.
+# Она всегда одинаковая — это включает кэширование промпта в DeepSeek
+# (повторяющееся начало тарифицируется со скидкой до 90%).
 AI_TUTOR_SYSTEM = (
-    "Ты — дружелюбный учебный помощник для школьника. "
-    "Отвечай по-русски коротко: 2–4 предложения. "
-    "Если просят разобрать тему — объясни простыми шагами с примером. "
-    "Не выполняй домашнее задание вместо ученика, а помогай понять. "
-    "Без markdown и списков."
+    "Ты — дружелюбный школьный помощник. Отвечай по-русски максимально "
+    "кратко: 1–3 предложения, без вступлений и воды. Если просят разобрать "
+    "тему — объясни в 3 коротких шага с примером. Не делай домашнее задание "
+    "за ученика, а помогай понять. Без markdown и списков."
 )
 
 
@@ -464,6 +495,36 @@ def save_teacher_users(data: dict) -> None:
     """Сохраняет подписки учителей."""
     with open(TEACHER_USERS_FILE, "w", encoding="utf-8") as file:
         json.dump(data, file, ensure_ascii=False, indent=2)
+
+
+def load_ai_usage() -> dict:
+    """Читает счётчик ИИ-запросов. Вчерашние записи не нужны — отбрасываем."""
+    if not AI_USAGE_FILE.exists():
+        return {}
+    try:
+        with open(AI_USAGE_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    today = datetime.now().date().isoformat()
+    return {
+        str(key): value
+        for key, value in data.items()
+        if isinstance(value, dict) and value.get("date") == today
+    }
+
+
+def save_ai_usage(data: dict) -> None:
+    """Сохраняет счётчик атомарно, чтобы не потерять его при сбое."""
+    temp = AI_USAGE_FILE.with_suffix(".tmp")
+    try:
+        with open(temp, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+        os.replace(temp, AI_USAGE_FILE)
+    except OSError as error:
+        print("Не удалось сохранить ai_usage.json:", error)
 
 
 def class_sort_key(name: str):
@@ -1351,21 +1412,25 @@ def analyze_photo_with_ai(client, image_bytes: bytes, caption: str,
 
 
 def ask_ai_tutor(client, subject: str, history: list, question: str,
-                 max_tokens: int = 400) -> str:
+                 max_tokens: int = 300) -> str:
     """
-    Короткий ответ AI-помощника. Экономия: low effort, немного токенов
-    на ответ и не больше 6 сообщений истории.
-    """
-    system_prompt = AI_TUTOR_SYSTEM
-    if subject:
-        system_prompt += f" Только что закончился урок: {subject}."
+    Короткий ответ AI-помощника. Экономия: low effort, 1–3 предложения,
+    максимум AI_HISTORY_LIMIT сообщений истории и фиксированный system-промпт
+    (его начало кэшируется DeepSeek и стоит дешевле).
 
-    messages = list(history[-6:]) + [{"role": "user", "content": question}]
+    Расписание и списки учителей сюда не передаются — только вопрос ученика
+    и короткая история диалога. Предмет добавляем в сообщение пользователя,
+    чтобы system-промпт оставался неизменным.
+    """
+    user_content = f"Предмет: {subject}. {question}" if subject else question
+    messages = list(history[-AI_HISTORY_LIMIT:]) + [
+        {"role": "user", "content": user_content}
+    ]
 
     message = client.messages.create(
         model=AI_MODEL,
         max_tokens=max_tokens,
-        system=system_prompt,
+        system=AI_TUTOR_SYSTEM,
         output_config={"effort": "low"},
         messages=messages,
     )
@@ -2628,7 +2693,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context,
             text,
             ai_context,
-            max_tokens=400 if ai_context else 300,
+            max_tokens=350 if ai_context else 300,
         )
         return
 
@@ -2664,13 +2729,35 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return
     last_calls[chat_id] = now_ts
 
+    # --- Дневной лимит ИИ-запросов (защита баланса DeepSeek) ---
+    # Кнопки расписания сюда не попадают: они обрабатываются выше обычным
+    # Python-кодом и не тратят ни одного токена.
+    today = datetime.now().date().isoformat()
+    usage = context.application.bot_data.setdefault("ai_usage", {})
+    key = str(chat_id)
+    record = usage.get(key)
+    if not isinstance(record, dict) or record.get("date") != today:
+        record = {"date": today, "count": 0}
+    if int(record.get("count", 0)) >= AI_DAILY_LIMIT:
+        await update.message.reply_text(
+            f"На сегодня лимит ИИ-запросов ({AI_DAILY_LIMIT}) исчерпан.\n"
+            "Расписание по кнопкам работает без ограничений — "
+            "можно смотреть его как обычно."
+        )
+        return
+    record["count"] = int(record.get("count", 0)) + 1
+    usage[key] = record
+    save_ai_usage(usage)
+
     histories = context.application.bot_data.setdefault("ai_history", {})
     history = histories.get(chat_id, [])
 
     # Ограничиваем длину вопроса, чтобы не тратить лишние токены.
-    question = text.strip()[:1000]
+    question = text.strip()[:800]
     subject = (ai_context or {}).get("subject", "")
 
+    # В DeepSeek уходит только вопрос и короткая история.
+    # Расписание и списки учителей в промпт не попадают.
     try:
         answer = await asyncio.to_thread(
             ask_ai_tutor,
@@ -2682,18 +2769,22 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE,
         )
     except Exception as error:
         print("Ошибка AI-помощника:", error)
+        # Неудачный запрос не должен съедать дневной лимит.
+        record["count"] = max(0, int(record.get("count", 1)) - 1)
+        usage[key] = record
+        save_ai_usage(usage)
         await update.message.reply_text(
             "Не получилось ответить. Попробуй ещё раз чуть позже."
         )
         return
 
-    # Храним только последние 6 сообщений (3 пары вопрос-ответ).
+    # Храним только последние AI_HISTORY_LIMIT сообщений (2 пары).
     histories[chat_id] = (
         history + [
             {"role": "user", "content": question},
             {"role": "assistant", "content": answer},
         ]
-    )[-6:]
+    )[-AI_HISTORY_LIMIT:]
 
     # Если шёл разговор про урок — продлеваем его ещё на 30 минут.
     if ai_context is not None:
@@ -3397,6 +3488,7 @@ def main():
     application.bot_data["stats"] = load_stats()
     application.bot_data["reminders"] = load_reminders()
     application.bot_data["teacher_users"] = load_teacher_users()
+    application.bot_data["ai_usage"] = load_ai_usage()
 
     # Клиент нейросети для распознавания фото замен (может быть None).
     application.bot_data["ai_client"] = create_ai_client()
@@ -3470,3 +3562,4 @@ def main():
 # (а не импортировать его из другого файла).
 if __name__ == "__main__":
     main()
+
